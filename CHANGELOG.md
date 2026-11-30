@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 — 2026-11-30
+
+- **Sortable lists:** click a column title on Overview, Rules, Proxies, Chains, Connections or Log to sort by it;
+  click again to reverse, a third time to go back. Names with numbers sort naturally ("Rule 2" before "Rule 10"),
+  IP addresses by number, and empty values (not checked, no exit IP) always go last.
+- Sorting the Rules list doesn't change which rule matches first: a note says so, **Show match order** goes back,
+  and Move up / Move down wait until it does.
+
 ## 0.4.0 — 2026-11-13
 
 - **HTTPS proxies:** a new proxy type that connects to the proxy over TLS, also as a hop inside a chain. The

@@ -69,6 +69,13 @@ pub struct Views {
     pub show_closed: bool,
     pub log_level: usize,
     pub settings_draft: Option<proxidize_core::config::Settings>,
+    // Column sorts per table; None = the list's own order.
+    pub overview_sort: Option<crate::widgets::Sort>,
+    pub rule_sort: Option<crate::widgets::Sort>,
+    pub proxy_sort: Option<crate::widgets::Sort>,
+    pub chain_sort: Option<crate::widgets::Sort>,
+    pub connection_sort: Option<crate::widgets::Sort>,
+    pub log_sort: Option<crate::widgets::Sort>,
 }
 
 /// How often the update check runs while Proxidize is open.

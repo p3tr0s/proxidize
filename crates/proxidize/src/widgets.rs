@@ -141,14 +141,144 @@ pub fn cells(row: Rect, cols: &[Col]) -> Vec<Rect> {
         .collect()
 }
 
-pub fn header(ui: &mut Ui, cols: &[Col]) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-    let p = ui.painter();
-    for (c, r) in cols.iter().zip(cells(rect, cols)) {
-        let align = if c.right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-        theme::text(p, r, c.title, small(), TEXT_MUTED, align);
+/// A column sort: which column, which way. `None` keeps the list's own order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sort {
+    pub col: usize,
+    pub descending: bool,
+}
+
+/// A value to sort a row by. `None` (no value: not checked, no exit IP) always sorts last.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Key {
+    Num(f64),
+    Text(String),
+    None,
+}
+
+impl Key {
+    pub fn text(s: impl AsRef<str>) -> Key {
+        let s = s.as_ref().trim();
+        if s.is_empty() || s == "-" {
+            Key::None
+        } else {
+            Key::Text(s.to_lowercase())
+        }
     }
-    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, HAIRLINE));
+
+    /// IPv4 addresses sort by number; anything else by text.
+    pub fn ip(s: Option<&str>) -> Key {
+        match s.map(str::trim) {
+            Some(v) => match v.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(a)) => Key::Num(u32::from(a) as f64),
+                _ => Key::text(v),
+            },
+            None => Key::None,
+        }
+    }
+}
+
+/// Text with digit runs compared as numbers: "Rule 2" before "Rule 10".
+fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut n = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        n.push(c);
+                        it.next();
+                    }
+                    n
+                };
+                let (m, n) = (take(&mut x), take(&mut y));
+                let (m, n) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
+                let o = m.len().cmp(&n.len()).then_with(|| m.cmp(n));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+pub fn compare(a: &Key, b: &Key, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let o = match (a, b) {
+        (Key::None, Key::None) => return Ordering::Equal,
+        (Key::None, _) => return Ordering::Greater,
+        (_, Key::None) => return Ordering::Less,
+        (Key::Num(x), Key::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Key::Text(x), Key::Text(y)) => natural(x, y),
+        (Key::Num(_), Key::Text(_)) => Ordering::Less,
+        (Key::Text(_), Key::Num(_)) => Ordering::Greater,
+    };
+    if descending {
+        o.reverse()
+    } else {
+        o
+    }
+}
+
+/// Sorts `items` by the chosen column (stable: equal rows keep their order). `None` leaves them as they are.
+pub fn sort_rows<T>(items: &mut [T], sort: Option<Sort>, key: impl Fn(&T, usize) -> Key) {
+    if let Some(s) = sort {
+        items.sort_by(|a, b| compare(&key(a, s.col), &key(b, s.col), s.descending));
+    }
+}
+
+/// Table header whose titled columns sort on click: ascending, descending, then back to the list's own order.
+pub fn sortable_header(ui: &mut Ui, cols: &[Col], sort: &mut Option<Sort>, salt: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    for (i, (c, r)) in cols.iter().zip(cells(rect, cols)).enumerate() {
+        if c.title.is_empty() {
+            continue;
+        }
+        let response =
+            ui.interact(r, egui::Id::unique(("sort", salt, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *sort = match *sort {
+                Some(Sort { col, descending: false }) if col == i => Some(Sort { col: i, descending: true }),
+                Some(Sort { col, descending: true }) if col == i => None,
+                _ => Some(Sort { col: i, descending: false }),
+            };
+        }
+        let active = sort.filter(|s| s.col == i);
+        let color = if active.is_some() {
+            TEXT
+        } else if response.hovered() {
+            TEXT_SECONDARY
+        } else {
+            TEXT_MUTED
+        };
+        let p = ui.painter();
+        let align = if c.right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        let shown = theme::text(p, r, c.title, small(), color, align);
+        if let Some(s) = active {
+            // a small triangle after the title (before it in right-aligned columns)
+            let cx = if c.right { shown.left() - 8.0 } else { shown.right() + 8.0 };
+            let cy = r.center().y;
+            let (tip, base) = if s.descending { (cy + 3.0, cy - 2.0) } else { (cy - 3.0, cy + 2.0) };
+            p.add(egui::Shape::convex_polygon(
+                vec![Pos2::new(cx - 4.0, base), Pos2::new(cx + 4.0, base), Pos2::new(cx, tip)],
+                ACCENT,
+                Stroke::NONE,
+            ));
+        }
+    }
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, HAIRLINE));
 }
 
 /// One selectable table row. Returns the row response (click, double-click, context menu) and its rect.
@@ -226,4 +356,24 @@ pub fn password(ui: &mut Ui, text: &mut String, width: f32) -> Response {
 
 pub fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>) -> Response {
     ui.add(egui::DragValue::new(value).range(range).speed(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorting() {
+        let mut v = vec!["Rule 10", "rule 2", "Alpha", "", "Rule 1"];
+        sort_rows(&mut v, Some(Sort { col: 0, descending: false }), |s, _| Key::text(s));
+        assert_eq!(v, ["Alpha", "Rule 1", "rule 2", "Rule 10", ""], "natural order, blanks last");
+        sort_rows(&mut v, Some(Sort { col: 0, descending: true }), |s, _| Key::text(s));
+        assert_eq!(v, ["Rule 10", "rule 2", "Rule 1", "Alpha", ""], "blanks stay last when descending");
+        let mut ips = vec![Some("10.0.0.2"), None, Some("9.9.9.9"), Some("100.1.1.1")];
+        sort_rows(&mut ips, Some(Sort { col: 0, descending: false }), |s, _| Key::ip(*s));
+        assert_eq!(ips, [Some("9.9.9.9"), Some("10.0.0.2"), Some("100.1.1.1"), None]);
+        let mut same = vec![(1, "b"), (1, "a")];
+        sort_rows(&mut same, None, |_, _| Key::None);
+        assert_eq!(same, [(1, "b"), (1, "a")]);
+    }
 }

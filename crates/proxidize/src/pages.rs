@@ -8,7 +8,7 @@ use proxidize_core::log::Level;
 use crate::app::App;
 use crate::dialogs::Dialog;
 use crate::theme::{self, *};
-use crate::widgets::{self, cells, fixed, flex, right, Kind};
+use crate::widgets::{self, cells, fixed, flex, right, Key, Kind};
 
 pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
@@ -67,6 +67,17 @@ fn programs_text(rule: &Rule) -> String {
 
 impl App {
     /// The route's name and cable: a proxy, or a chain (coloured by its exit hop).
+    /// What the Route column shows for a rule, as text (sorting).
+    fn route_label(&self, rule: &Rule) -> String {
+        match rule.action {
+            RuleAction::Proxy => {
+                self.route_cable(rule.route_id.as_deref()).map(|(n, _, _)| n).unwrap_or_else(|| "Missing proxy".into())
+            }
+            RuleAction::Direct => "Direct".into(),
+            RuleAction::Block => "Block".into(),
+        }
+    }
+
     pub fn route_cable(&self, route_id: Option<&str>) -> Option<(String, Color32, String)> {
         if let Some(p) = self.config.find_proxy(route_id) {
             return Some((
@@ -98,7 +109,7 @@ impl App {
 
         let cols =
             [flex("Program", 1.0, 160.0), flex("", 0.9, 80.0), fixed("Proxy", 220.0), fixed("Exit", 250.0), right("Open", 60.0)];
-        widgets::header(ui, &cols);
+        widgets::sortable_header(ui, &cols, &mut self.views.overview_sort, "overview");
         let open_by_rule = {
             let mut m: std::collections::HashMap<String, usize> = Default::default();
             for c in self.tracker.snapshot(false) {
@@ -106,7 +117,14 @@ impl App {
             }
             m
         };
-        let rules = self.config.rules.clone();
+        let mut rules = self.config.rules.clone();
+        widgets::sort_rows(&mut rules, self.views.overview_sort, |r, col| match col {
+            0 => Key::text(&r.name),
+            2 => Key::text(self.route_label(r)),
+            3 => Key::ip(self.route_health(r).and_then(|h| h.exit_ip.as_deref())),
+            4 => Key::Num(open_by_rule.get(&r.name).copied().unwrap_or(0) as f64),
+            _ => Key::None,
+        });
         if rules.is_empty() {
             ui.add_space(S6);
             widgets::hint(ui, "No rules yet. Add one to send a program through a proxy.");
@@ -324,6 +342,8 @@ impl App {
         });
         let selected = self.views.selected_rule.clone();
         let index = selected.as_ref().and_then(|id| self.config.rules.iter().position(|r| &r.id == id));
+        // Moving rules only makes sense in match order.
+        let unsorted = self.views.rule_sort.is_none();
         ui.horizontal(|ui| {
             widgets::search(ui, &mut self.views.rule_filter, "Search rules", 240.0);
             ui.add_space(S2);
@@ -339,11 +359,16 @@ impl App {
                 self.views.selected_rule = Some(copy.id);
                 self.commit(c);
             }
-            if widgets::button_enabled(ui, "Move up", Kind::Quiet, index.is_some_and(|i| i > 0)).clicked() {
+            if widgets::button_enabled(ui, "Move up", Kind::Quiet, unsorted && index.is_some_and(|i| i > 0)).clicked() {
                 self.move_rule(index.unwrap(), -1);
             }
-            if widgets::button_enabled(ui, "Move down", Kind::Quiet, index.is_some_and(|i| i + 1 < self.config.rules.len()))
-                .clicked()
+            if widgets::button_enabled(
+                ui,
+                "Move down",
+                Kind::Quiet,
+                unsorted && index.is_some_and(|i| i + 1 < self.config.rules.len()),
+            )
+            .clicked()
             {
                 self.move_rule(index.unwrap(), 1);
             }
@@ -372,9 +397,9 @@ impl App {
                     self.dialog = Some(Dialog::edit_rule(&self.config.rules[i]));
                 } else if delete {
                     self.dialog = Some(Dialog::confirm_delete_rule(&self.config.rules[i]));
-                } else if up && i > 0 {
+                } else if up && unsorted && i > 0 {
                     self.move_rule(i, -1);
-                } else if down && i + 1 < self.config.rules.len() {
+                } else if down && unsorted && i + 1 < self.config.rules.len() {
                     self.move_rule(i, 1);
                 }
             }
@@ -388,8 +413,8 @@ impl App {
             fixed("Route", 210.0),
             fixed("Exit", 190.0),
         ];
-        widgets::header(ui, &cols);
-        let visible: Vec<(usize, Rule)> = self
+        widgets::sortable_header(ui, &cols, &mut self.views.rule_sort, "rules");
+        let mut visible: Vec<(usize, Rule)> = self
             .config
             .rules
             .iter()
@@ -400,6 +425,28 @@ impl App {
             })
             .map(|(i, r)| (i, r.clone()))
             .collect();
+        widgets::sort_rows(&mut visible, self.views.rule_sort, |(_, r), col| match col {
+            1 => Key::text(&r.name),
+            2 => Key::text(programs_text(r)),
+            3 => Key::text(describe_match(r)),
+            4 => Key::text(self.route_label(r)),
+            5 => Key::ip(self.route_health(r).and_then(|h| h.exit_ip.as_deref())),
+            _ => Key::None,
+        });
+        if let Some(s) = self.views.rule_sort {
+            ui.horizontal(|ui| {
+                widgets::hint(
+                    ui,
+                    &format!(
+                        "Sorted by {}. Rules still match in their own order, top to bottom.",
+                        cols[s.col].title.to_lowercase()
+                    ),
+                );
+                if widgets::button(ui, "Show match order", Kind::Quiet).clicked() {
+                    self.views.rule_sort = None;
+                }
+            });
+        }
         if visible.is_empty() {
             ui.add_space(S6);
             widgets::hint(
@@ -567,14 +614,32 @@ impl App {
             flex("Location", 0.9, 110.0),
             right("Latency", 76.0),
         ];
-        widgets::header(ui, &cols);
-        let visible: Vec<_> = self
+        widgets::sortable_header(ui, &cols, &mut self.views.proxy_sort, "proxies");
+        let mut visible: Vec<_> = self
             .config
             .proxies
             .iter()
             .filter(|p| matches(&self.views.proxy_filter, &[&p.name, &p.host, p.username.as_deref().unwrap_or_default()]))
             .cloned()
             .collect();
+        widgets::sort_rows(&mut visible, self.views.proxy_sort, |p, col| {
+            let h = self.health.get(&p.id);
+            match col {
+                0 => Key::text(&p.name),
+                1 => Key::text(type_label(p.kind)),
+                2 => Key::text(format!("{}:{:05}", p.host, p.port)),
+                3 => h.map_or(Key::None, |h| Key::text(h.status_text())),
+                4 => Key::ip(h.and_then(|h| h.exit_ip.as_deref())),
+                5 => h.map_or(Key::None, |h| {
+                    Key::text(match (&h.city, h.country_text()) {
+                        (Some(c), t) if !t.is_empty() => format!("{t} {c}"),
+                        (_, t) => t,
+                    })
+                }),
+                6 => h.filter(|h| h.ok).map_or(Key::None, |h| Key::Num(h.latency_ms as f64)),
+                _ => Key::None,
+            }
+        });
         if visible.is_empty() {
             ui.add_space(S6);
             widgets::hint(
@@ -714,9 +779,15 @@ impl App {
         });
         ui.add_space(S3);
         let cols = [flex("Name", 0.7, 140.0), flex("Hops, in order", 2.0, 200.0), fixed("Used by", 140.0)];
-        widgets::header(ui, &cols);
-        let chains: Vec<_> =
+        widgets::sortable_header(ui, &cols, &mut self.views.chain_sort, "chains");
+        let mut chains: Vec<_> =
             self.config.chains.iter().filter(|c| matches(&self.views.chain_filter, &[&c.name])).cloned().collect();
+        widgets::sort_rows(&mut chains, self.views.chain_sort, |c, col| match col {
+            0 => Key::text(&c.name),
+            1 => Key::Num(c.proxy_ids.len() as f64),
+            2 => Key::Num(self.config.rules.iter().filter(|r| r.route_id.as_deref() == Some(&c.id)).count() as f64),
+            _ => Key::None,
+        });
         if chains.is_empty() {
             ui.add_space(S6);
             widgets::hint(
@@ -810,13 +881,23 @@ impl App {
             right("Down", 84.0),
             fixed("State", 124.0),
         ];
-        widgets::header(ui, &cols);
-        let records: Vec<_> = self
+        widgets::sortable_header(ui, &cols, &mut self.views.connection_sort, "connections");
+        let mut records: Vec<_> = self
             .tracker
             .snapshot(self.views.show_closed)
             .into_iter()
             .filter(|c| matches(&self.views.connection_filter, &[&c.process_name, &c.destination, &c.route_name, &c.rule_name]))
             .collect();
+        widgets::sort_rows(&mut records, self.views.connection_sort, |c, col| match col {
+            0 => Key::Num(c.started.timestamp_millis() as f64),
+            2 => Key::text(&c.process_name),
+            3 => Key::text(&c.destination),
+            4 => Key::text(&c.route_name),
+            5 => Key::Num(c.bytes_up() as f64),
+            6 => Key::Num(c.bytes_down() as f64),
+            7 => Key::text(c.state()),
+            _ => Key::None,
+        });
         if records.is_empty() {
             ui.add_space(S6);
             widgets::hint(
@@ -954,7 +1035,12 @@ impl App {
             .collect();
         entries.reverse();
         let cols = [fixed("Time", 84.0), fixed("", 22.0), flex("Message", 1.0, 200.0)];
-        widgets::header(ui, &cols);
+        widgets::sortable_header(ui, &cols, &mut self.views.log_sort, "log");
+        widgets::sort_rows(&mut entries, self.views.log_sort, |e, col| match col {
+            0 => Key::Num(e.sequence as f64),
+            2 => Key::text(&e.message),
+            _ => Key::None,
+        });
         egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("log").show_rows(
             ui,
             30.0,
